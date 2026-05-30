@@ -1,10 +1,51 @@
-const canvas = document.getElementById("gameCanvas");
-const ctx = canvas.getContext("2d");
+const renderer = new ThreeRenderer("three-container");
+
+var bgMusic = document.getElementById("bgMusic");
+var musicToggle = document.getElementById("musicToggle");
+var mouseTarget = null; // game coords {x, y} for mouse-driven movement
+var mouseDown = false;
+
+var musicPlaying = false;
+
+var musicSources = [
+  "Accordion.mp3",
+];
+var musicSourceIdx = 0;
+
+function tryPlayMusic() {
+  if (musicSourceIdx >= musicSources.length) {
+    statusText.textContent = "未找到音乐文件，请将 spongebob_theme.mp3 放入游戏目录";
+    musicToggle.textContent = "🔇";
+    return;
+  }
+  bgMusic.src = musicSources[musicSourceIdx];
+  bgMusic.play().then(function () {
+    musicPlaying = true;
+    musicToggle.textContent = "🔊";
+  }).catch(function () {
+    musicSourceIdx++;
+    tryPlayMusic();
+  });
+}
+
+musicToggle.addEventListener("click", function () {
+  if (musicPlaying) {
+    bgMusic.pause();
+    musicToggle.textContent = "🔇";
+    musicPlaying = false;
+  } else {
+    tryPlayMusic();
+  }
+});
 
 const startButton = document.getElementById("startButton");
 const rulesButton = document.getElementById("rulesButton");
 const rulesOverlay = document.getElementById("rulesOverlay");
 const closeRules = document.getElementById("closeRules");
+const cameraViewOverlay = document.getElementById("cameraViewOverlay");
+const confirmCameraView = document.getElementById("confirmCameraView");
+const cvCharacter = document.getElementById("cvCharacter");
+const cvDefault = document.getElementById("cvDefault");
 const powerUpOverlay = document.getElementById("powerUpOverlay");
 const confirmPowerUp = document.getElementById("confirmPowerUp");
 const puMagnet = document.getElementById("puMagnet");
@@ -43,6 +84,11 @@ const backToLevelCardsBtn = document.getElementById("backToLevelCards");
 const freeplayAdvanceControls = document.getElementById("freeplayAdvanceControls");
 const startFreePlayAdvance = document.getElementById("startFreePlayAdvance");
 const pauseButton = document.getElementById("pauseButton");
+const gameOverlayPause = document.getElementById("gameOverlayPause");
+const gameOverlayEnd = document.getElementById("gameOverlayEnd");
+const gameOverlayLevel = document.getElementById("gameOverlayLevel");
+const gameOverlayWinner = document.getElementById("gameOverlayWinner");
+const gameOverlayLevelText = document.getElementById("gameOverlayLevelText");
 
 const completedLevels = new Set();
 let level5LockClicks = 0;
@@ -145,6 +191,8 @@ function createPlayer(base, controlledByHuman, initialHp) {
     remoteControlled: false,
     caughtFlash: 0,
     bonusFlash: 0,
+    facingX: 0,     // facing direction in game coords (default: toward far ocean)
+    facingY: -1,
   };
 }
 
@@ -166,8 +214,8 @@ function canSimulateGame() {
 
 function spawnJellyfish() {
   return {
-    x: 90 + Math.random() * (canvas.width - 180),
-    y: 90 + Math.random() * (canvas.height - 160),
+    x: 90 + Math.random() * (960 - 180),
+    y: 90 + Math.random() * (540 - 160),
     radius: 18 + Math.random() * 8,
     speed: 34 + Math.random() * 34,
     angle: Math.random() * Math.PI * 2,
@@ -180,7 +228,7 @@ function spawnJellyfish() {
 function spawnGiantJellyfish(options = {}) {
   const radius = options.radius ?? 58;
   return {
-    x: options.x ?? canvas.width / 2,
+    x: options.x ?? 960 / 2,
     y: options.y ?? 130,
     radius,
     vx: options.vx ?? (Math.random() < 0.5 ? -1 : 1) * (72 + Math.random() * 58),
@@ -394,10 +442,42 @@ function handleHuman(player, dt) {
   if (touchMoves.has("up")) dy -= 1;
   if (touchMoves.has("down")) dy += 1;
 
+  // Mouse-driven movement (not in character view, not during level wait)
+  if (mouseTarget && !renderer.characterView && state && state.running && !state.waitingForNextLevel) {
+    var mdx = mouseTarget.x - player.x;
+    var mdy = mouseTarget.y - player.y;
+    var mlen = Math.hypot(mdx, mdy);
+    if (mlen > 8) {
+      dx = mdx / mlen;
+      dy = mdy / mlen;
+    } else {
+      dx = 0;
+      dy = 0;
+    }
+  }
+
+  // In character view, rotate input so UP=forward, DOWN=back, LEFT/RIGHT=strafe
+  if (renderer.characterView && (dx !== 0 || dy !== 0)) {
+    var fx = player.facingX;
+    var fy = player.facingY;
+    // Rotate (dx, dy) by the facing direction: forward key (dy=-1) maps to (fx, fy)
+    var newDx = -dx * fy - dy * fx;
+    var newDy = dx * fx - dy * fy;
+    dx = newDx;
+    dy = newDy;
+  }
+
   const length = Math.hypot(dx, dy) || 1;
   var moveSpeed = hasPowerUp("doubleSpeed") ? 440 : 220;
   player.vx = (dx / length) * moveSpeed;
   player.vy = (dy / length) * moveSpeed;
+
+  // Update facing direction from new velocity
+  var speed = Math.hypot(player.vx, player.vy);
+  if (speed > 5) {
+    player.facingX = player.vx / speed;
+    player.facingY = player.vy / speed;
+  }
 
   if ((keys.has(" ") || keys.has("Enter") || touchCatchHeld) && player.catchCooldown <= 0) {
     tryCatch(player);
@@ -416,10 +496,25 @@ function handleRemotePlayer(player, dt) {
   if (multiplayer.remoteInput.up) dy -= 1;
   if (multiplayer.remoteInput.down) dy += 1;
 
+  if (renderer.characterView && (dx !== 0 || dy !== 0)) {
+    var fx = player.facingX;
+    var fy = player.facingY;
+    var newDx = -dx * fy - dy * fx;
+    var newDy = dx * fx - dy * fy;
+    dx = newDx;
+    dy = newDy;
+  }
+
   const length = Math.hypot(dx, dy) || 1;
   var moveSpeed = hasPowerUp("doubleSpeed") ? 440 : 220;
   player.vx = (dx / length) * moveSpeed;
   player.vy = (dy / length) * moveSpeed;
+
+  var speed = Math.hypot(player.vx, player.vy);
+  if (speed > 5) {
+    player.facingX = player.vx / speed;
+    player.facingY = player.vy / speed;
+  }
 
   if (multiplayer.remoteInput.catch && player.catchCooldown <= 0) {
     tryCatch(player);
@@ -493,12 +588,29 @@ function movePlayer(player, dt) {
     player.vy = 0;
     return;
   }
-  player.x = clamp(player.x + player.vx * dt, player.radius, canvas.width - player.radius);
-  player.y = clamp(player.y + player.vy * dt, player.radius + 18, canvas.height - player.radius);
+
+  if (player.voidFall === undefined) player.voidFall = 0;
+
+  player.x = player.x + player.vx * dt;
+  player.y = player.y + player.vy * dt;
+
+  var offEdge = player.x < -10 || player.x > 970 || player.y < -10 || player.y > 550;
+
+  // Once falling, never recover — keep sinking to death
+  if (player.voidFall > 0 || offEdge) {
+    player.voidFall += dt;
+    player.vx *= 0.92;
+    player.vy *= 0.92;
+    if (player.voidFall >= 1.0) {
+      player.hp = 0;
+      player.vx = 0;
+      player.vy = 0;
+    }
+  }
 }
 
 function isInSeaweed(player) {
-  return player.y + player.radius * 0.5 >= canvas.height - SEAWEED_HEIGHT;
+  return player.y + player.radius * 0.5 >= 540 - SEAWEED_HEIGHT;
 }
 
 function updateSeaweedProtection(player, dt) {
@@ -558,7 +670,26 @@ function tryCatchOpponentBonus(player, catchRange) {
     player.caughtFlash = 0.35;
     player.bonusFlash = 0.7;
     opponent.catchBonusCooldown = 1.05;
-    statusText.textContent = `${player.name}抓到${opponent.name}，获得 ${bonusPoints} 分`;
+
+    // Drag opponent into the void — launch toward nearest edge
+    var distLeft = opponent.x;
+    var distRight = 960 - opponent.x;
+    var distTop = opponent.y;
+    var distBot = 540 - opponent.y;
+    var minDist = Math.min(distLeft, distRight, distTop, distBot);
+
+    if (minDist === distLeft) {
+      opponent.vx = -500; opponent.vy = 0;
+    } else if (minDist === distRight) {
+      opponent.vx = 500; opponent.vy = 0;
+    } else if (minDist === distTop) {
+      opponent.vx = 0; opponent.vy = -500;
+    } else {
+      opponent.vx = 0; opponent.vy = 500;
+    }
+    opponent.voidFall = 0; // start fresh fall
+
+    statusText.textContent = `${player.name}把${opponent.name}拖入虚空，获得 ${bonusPoints} 分`;
     return true;
   }
 
@@ -664,10 +795,10 @@ function updateJellyfish(dt) {
     jelly.x += Math.cos(jelly.angle) * jelly.speed * dt;
     jelly.y += Math.sin(jelly.angle) * jelly.speed * dt;
 
-    if (jelly.x < 36 || jelly.x > canvas.width - 36) jelly.angle = Math.PI - jelly.angle;
-    if (jelly.y < 54 || jelly.y > canvas.height - 42) jelly.angle = -jelly.angle;
-    jelly.x = clamp(jelly.x, 36, canvas.width - 36);
-    jelly.y = clamp(jelly.y, 54, canvas.height - 42);
+    if (jelly.x < 36 || jelly.x > 960 - 36) jelly.angle = Math.PI - jelly.angle;
+    if (jelly.y < 54 || jelly.y > 540 - 42) jelly.angle = -jelly.angle;
+    jelly.x = clamp(jelly.x, 36, 960 - 36);
+    jelly.y = clamp(jelly.y, 54, 540 - 42);
 
     if (jelly.shootTimer <= 0) {
       shootFrom(jelly);
@@ -680,7 +811,7 @@ function updateGiantJelly(dt) {
   if (!state.giantJellyEnabled && !state.bossActive) return;
 
   if (!state.bossActive && !state.giantJelly && !state.giantJellyAwarded && state.remaining <= 10) {
-    state.giantJelly = spawnGiantJellyfish({ x: canvas.width / 2, y: 130, vx: 92, vy: 58 });
+    state.giantJelly = spawnGiantJellyfish({ x: 960 / 2, y: 130, vx: 92, vy: 58 });
     statusText.textContent = "巨大水母出现了，接触 10 下可获得 100 分";
   }
 
@@ -719,10 +850,10 @@ function updateOneGiantJelly(giant, dt) {
 
   giant.x += giant.vx * dt;
   giant.y += giant.vy * dt;
-  if (giant.x < giant.radius + 20 || giant.x > canvas.width - giant.radius - 20) giant.vx *= -1;
-  if (giant.y < giant.radius + 36 || giant.y > canvas.height - giant.radius - 34) giant.vy *= -1;
-  giant.x = clamp(giant.x, giant.radius + 20, canvas.width - giant.radius - 20);
-  giant.y = clamp(giant.y, giant.radius + 36, canvas.height - giant.radius - 34);
+  if (giant.x < giant.radius + 20 || giant.x > 960 - giant.radius - 20) giant.vx *= -1;
+  if (giant.y < giant.radius + 36 || giant.y > 540 - giant.radius - 34) giant.vy *= -1;
+  giant.x = clamp(giant.x, giant.radius + 20, 960 - giant.radius - 20);
+  giant.y = clamp(giant.y, giant.radius + 36, 540 - giant.radius - 34);
 
   for (const player of state.players) {
     if (player.hp > 0 && distance(player, giant) < player.radius + giant.radius) {
@@ -734,8 +865,6 @@ function updateOneGiantJelly(giant, dt) {
 
 function startBossStage() {
   state.bossActive = true;
-  state.remaining = 120;
-  state.duration = 120;
   state.bullets = [];
   state.bossSpawnTimer = 0;
   state.bossJellies = Array.from({ length: 5 }, (_, index) =>
@@ -748,7 +877,7 @@ function startBossStage() {
       points: 100,
     }),
   );
-  statusText.textContent = "Boss 关卡开始：2 分钟内会出现超多巨大水母，派大星也在";
+  statusText.textContent = `Boss 关卡开始：剩余 ${Math.ceil(state.remaining)} 秒，派大星也在`;
 }
 
 function updateBossStage(dt) {
@@ -757,7 +886,7 @@ function updateBossStage(dt) {
     state.bossJellies.push(
       spawnGiantJellyfish({
         boss: true,
-        x: 100 + Math.random() * (canvas.width - 200),
+        x: 100 + Math.random() * (960 - 200),
         y: 80 + Math.random() * 230,
         radius: 44 + Math.random() * 16,
         maxHits: 10,
@@ -814,9 +943,9 @@ function updateBullets(dt) {
     (bullet) =>
       bullet.life > 0 &&
       bullet.x > -20 &&
-      bullet.x < canvas.width + 20 &&
+      bullet.x < 960 + 20 &&
       bullet.y > -20 &&
-      bullet.y < canvas.height + 20,
+      bullet.y < 540 + 20,
   );
 }
 
@@ -895,632 +1024,40 @@ function updateHud() {
   }
 }
 
-function drawBackground() {
-  const gradient = ctx.createLinearGradient(0, 0, 0, canvas.height);
-  gradient.addColorStop(0, "#7ce6ee");
-  gradient.addColorStop(1, "#1785a6");
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
 
-  ctx.fillStyle = "rgba(255,255,255,0.22)";
-  for (let i = 0; i < 18; i += 1) {
-    const x = (i * 83 + 37) % canvas.width;
-    const y = (i * 137 + performance.now() * 0.018) % canvas.height;
-    ctx.beginPath();
-    ctx.arc(x, y, 6 + (i % 4) * 4, 0, Math.PI * 2);
-    ctx.fill();
-  }
 
-  ctx.fillStyle = "#e7c96f";
-  ctx.fillRect(0, canvas.height - 28, canvas.width, 28);
-  ctx.fillStyle = "rgba(18,49,63,0.14)";
-  for (let x = 0; x < canvas.width; x += 38) {
-    ctx.beginPath();
-    ctx.arc(x, canvas.height - 16, 12, 0, Math.PI * 2);
-    ctx.fill();
-  }
 
-  drawSeaweed();
-}
 
-function drawSeaweed() {
-  const baseY = canvas.height - SEAWEED_HEIGHT;
-  const now = performance.now() * 0.003;
-  ctx.fillStyle = "rgba(32, 137, 86, 0.24)";
-  ctx.fillRect(0, baseY, canvas.width, SEAWEED_HEIGHT);
 
-  for (let x = -8; x < canvas.width + 16; x += 18) {
-    const height = 44 + ((x * 13) % 28);
-    const sway = Math.sin(now + x * 0.05) * 7;
-    ctx.strokeStyle = x % 36 === 0 ? "rgba(31, 122, 72, 0.88)" : "rgba(45, 156, 94, 0.8)";
-    ctx.lineWidth = x % 36 === 0 ? 5 : 3;
-    ctx.beginPath();
-    ctx.moveTo(x, canvas.height - 24);
-    ctx.quadraticCurveTo(x + sway, canvas.height - height * 0.55, x + sway * 0.4, canvas.height - height);
-    ctx.stroke();
-  }
-}
 
-function drawJellyfish(jelly) {
-  ctx.save();
-  ctx.translate(jelly.x, jelly.y);
-  const bob = Math.sin(jelly.pulse) * 3;
-  ctx.fillStyle = "#d889ff";
-  ctx.strokeStyle = "#8a45bd";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.arc(0, bob, jelly.radius, Math.PI, 0);
-  ctx.quadraticCurveTo(jelly.radius * 0.8, jelly.radius * 0.9, 0, jelly.radius * 0.82 + bob);
-  ctx.quadraticCurveTo(-jelly.radius * 0.8, jelly.radius * 0.9, -jelly.radius, bob);
-  ctx.fill();
-  ctx.stroke();
 
-  ctx.strokeStyle = "rgba(104, 38, 150, 0.78)";
-  ctx.lineWidth = 2;
-  for (let i = -2; i <= 2; i += 1) {
-    ctx.beginPath();
-    ctx.moveTo(i * 7, jelly.radius * 0.72 + bob);
-    ctx.quadraticCurveTo(i * 10, jelly.radius * 1.35 + bob, i * 4, jelly.radius * 1.85 + bob);
-    ctx.stroke();
-  }
-  ctx.restore();
-}
 
-function drawGiantJellyfish(giant) {
-  if (!giant) return;
 
-  var isEmperor = giant.maxHits === 100;
-  ctx.save();
-  ctx.translate(giant.x, giant.y);
-  var scale = 1 + Math.sin(giant.pulse) * 0.05;
-  var radius = giant.radius * scale;
 
-  if (giant.explodeFlash > 0) {
-    ctx.fillStyle = "rgba(255, 244, 93, " + Math.max(0, giant.explodeFlash * 1.8) + ")";
-    ctx.beginPath();
-    ctx.arc(0, 0, radius + (0.5 - giant.explodeFlash) * 180, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  if (isEmperor) {
-    // Golden emperor jellyfish body
-    ctx.fillStyle = "#ffd700";
-    ctx.strokeStyle = "#8b6914";
-  } else {
-    ctx.fillStyle = "#b05cff";
-    ctx.strokeStyle = "#4c167c";
-  }
-  ctx.lineWidth = isEmperor ? 7 : 5;
-  ctx.shadowColor = "rgba(255,255,255,0.65)";
-  ctx.shadowBlur = isEmperor ? 30 : 20;
-  ctx.beginPath();
-  ctx.arc(0, -4, radius, Math.PI, 0);
-  ctx.quadraticCurveTo(radius * 0.9, radius * 0.9, 0, radius * 0.78);
-  ctx.quadraticCurveTo(-radius * 0.9, radius * 0.9, -radius, -4);
-  ctx.fill();
-  ctx.stroke();
-
-  // Draw crown for emperor
-  if (isEmperor) {
-    ctx.shadowColor = "rgba(255, 200, 20, 0.7)";
-    ctx.shadowBlur = 14;
-    ctx.fillStyle = "#ffd700";
-    ctx.strokeStyle = "#8b6914";
-    ctx.lineWidth = 4;
-    ctx.beginPath();
-    var crownY = -radius - 12;
-    var crownW = radius * 0.55;
-    ctx.moveTo(-crownW, crownY + 22);
-    ctx.lineTo(-crownW, crownY);
-    ctx.lineTo(-crownW * 0.6, crownY - 16);
-    ctx.lineTo(-crownW * 0.15, crownY - 4);
-    ctx.lineTo(0, crownY - 24);
-    ctx.lineTo(crownW * 0.15, crownY - 4);
-    ctx.lineTo(crownW * 0.6, crownY - 16);
-    ctx.lineTo(crownW, crownY);
-    ctx.lineTo(crownW, crownY + 22);
-    ctx.closePath();
-    ctx.fill();
-    ctx.stroke();
-    // Jewels on crown
-    ctx.fillStyle = "#e83030";
-    ctx.strokeStyle = "#6b1010";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(-crownW * 0.6, crownY - 10, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#3070e8";
-    ctx.beginPath();
-    ctx.arc(0, crownY - 16, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-    ctx.fillStyle = "#e83030";
-    ctx.beginPath();
-    ctx.arc(crownW * 0.6, crownY - 10, 4, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.stroke();
-  }
-
-  ctx.shadowBlur = 0;
-  ctx.strokeStyle = isEmperor ? "rgba(120, 80, 20, 0.82)" : "rgba(72, 22, 124, 0.82)";
-  ctx.lineWidth = isEmperor ? 5 : 4;
-  for (var i = -4; i <= 4; i += 1) {
-    ctx.beginPath();
-    ctx.moveTo(i * 13, radius * 0.62);
-    ctx.quadraticCurveTo(i * 17, radius * 1.15, i * 7, radius * 1.7);
-    ctx.stroke();
-  }
-
-  ctx.fillStyle = "#ffffff";
-  ctx.strokeStyle = "#12313f";
-  ctx.lineWidth = isEmperor ? 5 : 4;
-  ctx.font = "800 " + (isEmperor ? 26 : 24) + "px Microsoft YaHei, Arial";
-  ctx.textAlign = "center";
-  var hitText = giant.hits + "/" + giant.maxHits;
-  ctx.strokeText(hitText, 0, 6);
-  ctx.fillText(hitText, 0, 6);
-  ctx.restore();
-}
-
-function drawBullet(bullet) {
-  ctx.save();
-  ctx.translate(bullet.x, bullet.y);
-  ctx.strokeStyle = bullet.power > 1 ? "#ff7b3d" : "#fff45d";
-  ctx.lineWidth = bullet.power > 1 ? 7 : 4;
-  ctx.shadowColor = "#fff45d";
-  ctx.shadowBlur = bullet.power > 1 ? 20 : 12;
-  ctx.beginPath();
-  ctx.moveTo(-8, -4);
-  ctx.lineTo(-1, 1);
-  ctx.lineTo(-6, 7);
-  ctx.lineTo(9, -2);
-  ctx.stroke();
-  ctx.restore();
-}
-
-function drawPlayer(player) {
-  ctx.save();
-  ctx.translate(player.x, player.y);
-  const flashing = player.invincible > 0 && Math.floor(player.invincible * 12) % 2 === 0;
-  ctx.globalAlpha = flashing ? 0.45 : 1;
-
-  if (player.id === "spongebob") drawSponge(player);
-  else if (player.id === "patrick") drawPatrick(player);
-  else if (player.id === "karen") drawKarenPlayer(player);
-  else if (player.id === "plankton") drawPlanktonPlayer(player);
-
-  if (player.catchCooldown > 0.18) {
-    ctx.strokeStyle = player.controlledByHuman ? "#ffffff" : "rgba(18,49,63,0.65)";
-    ctx.lineWidth = 3;
-    ctx.beginPath();
-    ctx.arc(22, -12, player.radius + 30, -0.8, 0.95);
-    ctx.stroke();
-  }
-
-  if (player.caughtFlash > 0) {
-    ctx.fillStyle = "rgba(255,255,255,0.72)";
-    ctx.beginPath();
-    ctx.arc(0, -42, 12 + player.caughtFlash * 30, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  if (player.bonusFlash > 0) {
-    ctx.fillStyle = "#ffffff";
-    ctx.strokeStyle = "#12313f";
-    ctx.lineWidth = 4;
-    ctx.font = "800 24px Microsoft YaHei, Arial";
-    ctx.textAlign = "center";
-    ctx.strokeText("+10", 0, -54);
-    ctx.fillText("+10", 0, -54);
-  }
-
-  if (player.inSeaweed) {
-    const active = hasSeaweedProtection(player);
-    ctx.fillStyle = active ? "#ffffff" : "#ffe0df";
-    ctx.strokeStyle = active ? "#176f45" : "#9c2e2a";
-    ctx.lineWidth = 3;
-    ctx.font = "800 16px Microsoft YaHei, Arial";
-    ctx.textAlign = "center";
-    const label = active ? `草 ${Math.ceil(player.seaweedSafeTime)}` : "草 0";
-    ctx.strokeText(label, 0, -72);
-    ctx.fillText(label, 0, -72);
-  }
-
-  ctx.restore();
-}
-
-function drawSponge(player) {
-  ctx.fillStyle = player.color;
-  ctx.strokeStyle = "#6e5d21";
-  ctx.lineWidth = 3;
-  ctx.fillRect(-22, -29, 44, 48);
-  ctx.strokeRect(-22, -29, 44, 48);
-  ctx.fillStyle = "#fff";
-  ctx.fillRect(-20, 19, 40, 12);
-  ctx.fillStyle = player.accent;
-  ctx.fillRect(-20, 31, 40, 12);
-  drawEyes();
-  ctx.fillStyle = "#246c89";
-  ctx.fillRect(-12, 43, 8, 12);
-  ctx.fillRect(5, 43, 8, 12);
-}
-
-function drawPatrick(player) {
-  ctx.fillStyle = player.color;
-  ctx.strokeStyle = "#9e5365";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(0, -36);
-  ctx.lineTo(25, 22);
-  ctx.lineTo(10, 52);
-  ctx.lineTo(0, 35);
-  ctx.lineTo(-12, 52);
-  ctx.lineTo(-25, 22);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-  ctx.fillStyle = player.accent;
-  ctx.fillRect(-20, 22, 40, 16);
-  drawEyes();
-}
-
-function drawKarenPlayer(player) {
-  // Antenna
-  ctx.strokeStyle = "#4a6a7a";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(0, -32);
-  ctx.lineTo(3, -46);
-  ctx.stroke();
-  ctx.fillStyle = "#ff6b6b";
-  ctx.beginPath();
-  ctx.arc(3, -48, 3, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Screen body — outer bezel
-  var grad = ctx.createLinearGradient(-24, -32, 24, -32);
-  grad.addColorStop(0, "#8ab8d0");
-  grad.addColorStop(0.5, "#c8e4f0");
-  grad.addColorStop(1, "#6a9ab8");
-  ctx.fillStyle = grad;
-  ctx.strokeStyle = "#2c5f8a";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.roundRect(-24, -32, 48, 54, 4);
-  ctx.fill();
-  ctx.stroke();
-
-  // Inner screen
-  ctx.fillStyle = "#0d2530";
-  ctx.strokeStyle = "#1a4458";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(-18, -26, 36, 32, 2);
-  ctx.fill();
-  ctx.stroke();
-
-  // Green waveform face
-  ctx.strokeStyle = "#4caf50";
-  ctx.lineWidth = 2.5;
-  ctx.shadowColor = "#7fff7f";
-  ctx.shadowBlur = 4;
-  ctx.beginPath();
-  ctx.moveTo(-14, -2);
-  ctx.lineTo(-8, -18);
-  ctx.lineTo(-1, -6);
-  ctx.lineTo(6, -20);
-  ctx.lineTo(14, -6);
-  ctx.stroke();
-  ctx.shadowBlur = 0;
-
-  // Green "eye" dot
-  ctx.fillStyle = "#7fff7f";
-  ctx.shadowColor = "#7fff7f";
-  ctx.shadowBlur = 5;
-  ctx.beginPath();
-  ctx.arc(0, -14, 3.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.shadowBlur = 0;
-
-  // Control panel below screen
-  ctx.fillStyle = "#5a7a8a";
-  ctx.fillRect(-18, 8, 36, 10);
-  ctx.strokeStyle = "#3d5563";
-  ctx.lineWidth = 1;
-  ctx.strokeRect(-18, 8, 36, 10);
-  // Buttons
-  ctx.fillStyle = "#ff6b6b";
-  ctx.beginPath();
-  ctx.arc(-8, 13, 3, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = "#7fff7f";
-  ctx.beginPath();
-  ctx.arc(0, 13, 3, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = "#ffe85c";
-  ctx.beginPath();
-  ctx.arc(8, 13, 3, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Base bar
-  ctx.fillStyle = "#4a6270";
-  ctx.strokeStyle = "#2c404d";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.roundRect(-20, 20, 40, 8, 2);
-  ctx.fill();
-  ctx.stroke();
-
-  // Wheels with hubs
-  function drawWheel(cx, cy_r) {
-    ctx.fillStyle = "#2c2c2c";
-    ctx.beginPath();
-    ctx.arc(cx, cy_r, 7, 0, Math.PI * 2);
-    ctx.fill();
-    ctx.strokeStyle = "#555";
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.arc(cx, cy_r, 7, 0, Math.PI * 2);
-    ctx.stroke();
-    // Hub
-    ctx.fillStyle = "#888";
-    ctx.beginPath();
-    ctx.arc(cx, cy_r, 2.5, 0, Math.PI * 2);
-    ctx.fill();
-    // Spokes
-    ctx.strokeStyle = "#666";
-    ctx.lineWidth = 1;
-    for (var a = 0; a < 4; a++) {
-      var angle = a * Math.PI / 2;
-      ctx.beginPath();
-      ctx.moveTo(cx + Math.cos(angle) * 2.5, cy_r + Math.sin(angle) * 2.5);
-      ctx.lineTo(cx + Math.cos(angle) * 6, cy_r + Math.sin(angle) * 6);
-      ctx.stroke();
-    }
-  }
-  drawWheel(-14, 34);
-  drawWheel(14, 34);
-
-  // Screen glare
-  ctx.fillStyle = "rgba(255,255,255,0.12)";
-  ctx.beginPath();
-  ctx.moveTo(-14, -24);
-  ctx.lineTo(-4, -24);
-  ctx.lineTo(-14, -6);
-  ctx.closePath();
-  ctx.fill();
-}
-
-function drawPlanktonPlayer(player) {
-  // Antennae with segments
-  ctx.strokeStyle = "#2d5a1e";
-  ctx.lineWidth = 2;
-  // Left antenna
-  ctx.beginPath();
-  ctx.moveTo(-4, -24);
-  ctx.lineTo(-10, -38);
-  ctx.lineTo(-8, -44);
-  ctx.stroke();
-  // Right antenna
-  ctx.beginPath();
-  ctx.moveTo(4, -24);
-  ctx.lineTo(10, -38);
-  ctx.lineTo(8, -44);
-  ctx.stroke();
-  // Antenna balls
-  ctx.fillStyle = "#e53935";
-  ctx.beginPath();
-  ctx.arc(-8, -46, 3.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = "#b71c1c";
-  ctx.lineWidth = 1;
-  ctx.beginPath();
-  ctx.arc(-8, -46, 3.5, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.fillStyle = "#e53935";
-  ctx.beginPath();
-  ctx.arc(8, -46, 3.5, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = "#b71c1c";
-  ctx.beginPath();
-  ctx.arc(8, -46, 3.5, 0, Math.PI * 2);
-  ctx.stroke();
-
-  // Body — pear-shaped using bezier curves
-  ctx.fillStyle = player.color;
-  ctx.strokeStyle = player.accent;
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(0, -28);
-  ctx.bezierCurveTo(-14, -22, -20, -4, -16, 12);
-  ctx.bezierCurveTo(-10, 14, 10, 14, 16, 12);
-  ctx.bezierCurveTo(20, -4, 14, -22, 0, -28);
-  ctx.closePath();
-  ctx.fill();
-  ctx.stroke();
-
-  // Body spots / texture
-  ctx.fillStyle = "#388e3c";
-  ctx.beginPath();
-  ctx.arc(-5, 0, 2.5, 0, Math.PI * 2);
-  ctx.arc(6, 4, 2, 0, Math.PI * 2);
-  ctx.arc(-9, 8, 1.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Single large eye — white sclera
-  ctx.fillStyle = "#ffffff";
-  ctx.strokeStyle = "#12313f";
-  ctx.lineWidth = 2.5;
-  ctx.beginPath();
-  ctx.arc(0, -14, 9, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-  // Red iris/pupil
-  var eyeGrad = ctx.createRadialGradient(0, -15, 1, 0, -14, 6);
-  eyeGrad.addColorStop(0, "#ff1744");
-  eyeGrad.addColorStop(0.7, "#c62828");
-  eyeGrad.addColorStop(1, "#880e0e");
-  ctx.fillStyle = eyeGrad;
-  ctx.beginPath();
-  ctx.arc(0, -14, 5.5, 0, Math.PI * 2);
-  ctx.fill();
-  // Pupil highlight
-  ctx.fillStyle = "#ff8a80";
-  ctx.beginPath();
-  ctx.arc(-1, -16, 2, 0, Math.PI * 2);
-  ctx.fill();
-  // Eye highlight dot
-  ctx.fillStyle = "#ffffff";
-  ctx.beginPath();
-  ctx.arc(-2, -17, 1, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Angry thick eyebrows
-  ctx.strokeStyle = "#1b5e20";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.moveTo(-11, -26);
-  ctx.lineTo(-3, -22);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(11, -26);
-  ctx.lineTo(3, -22);
-  ctx.stroke();
-
-  // Mouth — evil grin
-  ctx.strokeStyle = "#1b5e20";
-  ctx.lineWidth = 1.5;
-  ctx.beginPath();
-  ctx.moveTo(-5, 4);
-  ctx.quadraticCurveTo(0, 10, 5, 4);
-  ctx.stroke();
-  // Teeth
-  ctx.fillStyle = "#ffffff";
-  ctx.fillRect(-3, 4, 2, 3);
-  ctx.fillRect(1, 4, 2, 3);
-
-  // Arms with bends
-  ctx.strokeStyle = "#2d5a1e";
-  ctx.lineWidth = 2.5;
-  ctx.lineCap = "round";
-  ctx.beginPath();
-  ctx.moveTo(-14, -2);
-  ctx.lineTo(-20, -6);
-  ctx.lineTo(-24, 4);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(14, -2);
-  ctx.lineTo(20, -6);
-  ctx.lineTo(24, 4);
-  ctx.stroke();
-  ctx.lineCap = "butt";
-
-  // Legs with small feet
-  ctx.beginPath();
-  ctx.moveTo(-5, 12);
-  ctx.lineTo(-7, 20);
-  ctx.lineTo(-11, 21);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(5, 12);
-  ctx.lineTo(7, 20);
-  ctx.lineTo(11, 21);
-  ctx.stroke();
-}
-
-function drawEyes() {
-  ctx.fillStyle = "#fff";
-  ctx.beginPath();
-  ctx.arc(-8, -10, 7, 0, Math.PI * 2);
-  ctx.arc(8, -10, 7, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.fillStyle = "#12313f";
-  ctx.beginPath();
-  ctx.arc(-6, -9, 3, 0, Math.PI * 2);
-  ctx.arc(10, -9, 3, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = "#12313f";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(0, 5, 9, 0.1, Math.PI - 0.1);
-  ctx.stroke();
-}
-
-function drawPauseOverlay() {
-  if (!state || !state.paused) return;
-  ctx.save();
-  ctx.fillStyle = "rgba(18,49,63,0.55)";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = "#ffffff";
-  ctx.textAlign = "center";
-  ctx.font = "700 44px Microsoft YaHei, Arial";
-  ctx.fillText("⏸ 已暂停", canvas.width / 2, canvas.height / 2 - 8);
-  ctx.font = "700 20px Microsoft YaHei, Arial";
-  ctx.fillText("按 P 键继续游戏", canvas.width / 2, canvas.height / 2 + 34);
-  ctx.restore();
-}
-
-function drawEndMessage() {
-  if (!state || state.running) return;
-  ctx.save();
-  ctx.fillStyle = "rgba(18,49,63,0.62)";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = "#ffffff";
-  ctx.textAlign = "center";
-  ctx.font = "700 44px Microsoft YaHei, Arial";
-  ctx.fillText(state.winner, canvas.width / 2, canvas.height / 2 - 12);
-  ctx.font = "700 22px Microsoft YaHei, Arial";
-  ctx.fillText("点击重新开始再来一局", canvas.width / 2, canvas.height / 2 + 34);
-  ctx.restore();
-}
 
 function draw() {
-  if (state && state.gameMode === "redlight") {
-    drawRedLight();
-    return;
-  }
-
-  drawBackground();
-  if (!state) {
-    ctx.fillStyle = "rgba(18,49,63,0.72)";
-    ctx.textAlign = "center";
-    ctx.font = "700 34px Microsoft YaHei, Arial";
-    ctx.fillText("准备好下海抓水母", canvas.width / 2, canvas.height / 2 - 8);
-    ctx.font = "700 20px Microsoft YaHei, Arial";
-    ctx.fillText("选择角色和时间后开始", canvas.width / 2, canvas.height / 2 + 34);
-    return;
-  }
-  state.jellyfish.forEach(drawJellyfish);
-  drawGiantJellyfish(state.giantJelly);
-  state.bossJellies.forEach(drawGiantJellyfish);
-  state.bullets.forEach(drawBullet);
-  state.players.forEach(drawPlayer);
-  drawEndMessage();
-  drawLevelCompleteMessage();
-  drawPauseOverlay();
+  if (renderer) renderer.render(state);
+  updateOverlays();
 }
 
-function drawLevelCompleteMessage() {
-  if (!state || !state.waitingForNextLevel) return;
-  ctx.save();
-  ctx.fillStyle = "rgba(18,49,63,0.52)";
-  ctx.fillRect(0, 0, canvas.width, canvas.height);
-  ctx.fillStyle = "#ffffff";
-  ctx.textAlign = "center";
-  ctx.font = "700 40px Microsoft YaHei, Arial";
-  const isLast = state.currentLevel >= LEVELS.length;
-  if (state.currentLevel === 8) {
-    ctx.fillText("第八关完成！", canvas.width / 2, canvas.height / 2 - 12);
-    ctx.font = "700 20px Microsoft YaHei, Arial";
-    ctx.fillText("按空格或点击画面返回第五关 Boss", canvas.width / 2, canvas.height / 2 + 34);
-  } else {
-    ctx.fillText(isLast ? "全部通关！" : "第 " + state.currentLevel + " 关完成！", canvas.width / 2, canvas.height / 2 - 12);
-    ctx.font = "700 20px Microsoft YaHei, Arial";
-    ctx.fillText(isLast ? "按空格或点击画面查看结果" : "按空格或点击画面进入下一关", canvas.width / 2, canvas.height / 2 + 34);
+function updateOverlays() {
+  gameOverlayPause.hidden = !state || !state.paused;
+  gameOverlayEnd.hidden = !state || state.running;
+  gameOverlayLevel.hidden = !state || !state.waitingForNextLevel;
+
+  if (state && !state.running && state.winner) {
+    gameOverlayWinner.textContent = state.winner;
   }
-  ctx.restore();
+  if (state && state.waitingForNextLevel) {
+    const isLast = state.currentLevel >= LEVELS.length;
+    if (state.currentLevel === 8) {
+      gameOverlayLevelText.textContent = "第八关完成！";
+    } else {
+      gameOverlayLevelText.textContent = isLast ? "全部通关！" : "第 " + state.currentLevel + " 关完成！";
+    }
+  }
 }
+
 
 function loop(now) {
   const dt = Math.min((now - lastTime) / 1000, 0.033);
@@ -1902,6 +1439,39 @@ watchAdButton.addEventListener("click", function () {
   cb("all");
 });
 
+// Camera view choice (level 1 only)
+var selectedCameraView = "default";
+var pendingCameraViewCallback = null;
+
+function showCameraViewChoice(callback) {
+  selectedCameraView = "default";
+  pendingCameraViewCallback = callback;
+  cvCharacter.classList.remove("selected");
+  cvDefault.classList.add("selected");
+  cameraViewOverlay.hidden = false;
+}
+
+cvCharacter.addEventListener("click", function () {
+  selectedCameraView = "character";
+  cvCharacter.classList.add("selected");
+  cvDefault.classList.remove("selected");
+});
+
+cvDefault.addEventListener("click", function () {
+  selectedCameraView = "default";
+  cvDefault.classList.add("selected");
+  cvCharacter.classList.remove("selected");
+});
+
+confirmCameraView.addEventListener("click", function () {
+  if (!pendingCameraViewCallback) return;
+  cameraViewOverlay.hidden = true;
+  var cb = pendingCameraViewCallback;
+  pendingCameraViewCallback = null;
+  renderer.characterView = (selectedCameraView === "character");
+  cb();
+});
+
 function hasPowerUp(type) {
   return state && (state.powerUp === type || state.powerUp === "all");
 }
@@ -2078,8 +1648,8 @@ function updateRedLight(dt) {
     if (distance(player, rl.plankton) < player.radius + 30) {
       player.score += 10;
       player.bonusFlash = 1;
-      player.x = player.id === "spongebob" ? canvas.width * 0.35 : canvas.width * 0.65;
-      player.y = canvas.height - 90;
+      player.x = player.id === "spongebob" ? 960 * 0.35 : 960 * 0.65;
+      player.y = 540 - 90;
       statusText.textContent = `${player.name} 摸到皮老板 +10 分！退回起点`;
     }
   }
@@ -2126,8 +1696,8 @@ function moveRedLightPlayer(player, dt, rl) {
         var dx2 = player.x - rl.plankton.x;
         var dy2 = player.y - rl.plankton.y;
         var dl = Math.hypot(dx2, dy2) || 1;
-        player.x = clamp(player.x + (dx2 / dl) * 70, player.radius, canvas.width - player.radius);
-        player.y = clamp(player.y + (dy2 / dl) * 70, player.radius + 18, canvas.height - player.radius);
+        player.x = clamp(player.x + (dx2 / dl) * 70, player.radius, 960 - player.radius);
+        player.y = clamp(player.y + (dy2 / dl) * 70, player.radius + 18, 540 - player.radius);
         player.vx = 0; player.vy = 0;
         statusText.textContent = player.name + " 动了！-1 生命，退一步";
         return;
@@ -2155,129 +1725,7 @@ function handleRedLightAi(player, dt, rl) {
   movePlayer(player, dt);
 }
 
-function drawRedLight() {
-  drawBackground();
 
-  var rl = state.rl;
-  var pl = rl.plankton;
-
-  drawPlankton(pl.x, pl.y);
-
-  state.players.forEach(drawPlayer);
-
-  var signalY = 50;
-  ctx.fillStyle = rl.phase === "green" ? "#4caf50" : rl.phase === "turning" ? "#ff9800" : "#f44336";
-  ctx.strokeStyle = "#ffffff";
-  ctx.lineWidth = 4;
-  ctx.shadowColor = rl.phase === "green" ? "#4caf50" : rl.phase === "turning" ? "#ff9800" : "#f44336";
-  ctx.shadowBlur = 24;
-  ctx.beginPath();
-  ctx.arc(canvas.width / 2, signalY, 22, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-  ctx.shadowBlur = 0;
-
-  ctx.fillStyle = "#ffffff";
-  ctx.strokeStyle = "#12313f";
-  ctx.lineWidth = 2;
-  ctx.font = "800 14px Microsoft YaHei, Arial";
-  ctx.textAlign = "center";
-  var label = rl.phase === "green" ? "绿灯" : rl.phase === "turning" ? "预备" : "红灯";
-  ctx.strokeText(label, canvas.width / 2, signalY + 5);
-  ctx.fillText(label, canvas.width / 2, signalY + 5);
-
-  ctx.fillStyle = "#ffffff";
-  ctx.font = "700 16px Microsoft YaHei, Arial";
-  ctx.fillText("摸到皮老板 +10 分", canvas.width / 2, signalY + 46);
-
-  drawEndMessage();
-  drawLevelCompleteMessage();
-  drawPauseOverlay();
-}
-
-function drawPlankton(x, y) {
-  ctx.save();
-  ctx.translate(x, y);
-
-  // Antennae
-  ctx.strokeStyle = "#2d5a1e";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(-4, -16);
-  ctx.quadraticCurveTo(-12, -34, -10, -40);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(4, -16);
-  ctx.quadraticCurveTo(12, -34, 10, -40);
-  ctx.stroke();
-  ctx.fillStyle = "#ff6b6b";
-  ctx.beginPath();
-  ctx.arc(-10, -41, 3, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.beginPath();
-  ctx.arc(10, -41, 3, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Body
-  ctx.fillStyle = "#4caf50";
-  ctx.strokeStyle = "#1b5e20";
-  ctx.lineWidth = 3;
-  ctx.beginPath();
-  ctx.ellipse(0, -4, 14, 18, 0, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.stroke();
-
-  // Eye
-  ctx.fillStyle = "#ffffff";
-  ctx.beginPath();
-  ctx.arc(0, -10, 7, 0, Math.PI * 2);
-  ctx.fill();
-  ctx.strokeStyle = "#12313f";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.arc(0, -10, 7, 0, Math.PI * 2);
-  ctx.stroke();
-  ctx.fillStyle = "#c62828";
-  ctx.beginPath();
-  ctx.arc(0, -10, 3.5, 0, Math.PI * 2);
-  ctx.fill();
-
-  // Eyebrow (angry look)
-  ctx.strokeStyle = "#1b5e20";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(-6, -18);
-  ctx.lineTo(-1, -15);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(6, -18);
-  ctx.lineTo(1, -15);
-  ctx.stroke();
-
-  // Arms
-  ctx.strokeStyle = "#2d5a1e";
-  ctx.lineWidth = 2;
-  ctx.beginPath();
-  ctx.moveTo(-12, 0);
-  ctx.lineTo(-20, 8);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(12, 0);
-  ctx.lineTo(20, 8);
-  ctx.stroke();
-
-  // Legs
-  ctx.beginPath();
-  ctx.moveTo(-5, 12);
-  ctx.lineTo(-7, 20);
-  ctx.stroke();
-  ctx.beginPath();
-  ctx.moveTo(5, 12);
-  ctx.lineTo(7, 20);
-  ctx.stroke();
-
-  ctx.restore();
-}
 
 function startLevel(levelNum) {
   if (!isLevelUnlocked(levelNum)) return;
@@ -2297,7 +1745,7 @@ function startLevel(levelNum) {
   durationInput.value = duration;
   initialHpInput.value = initialHp;
 
-  showPowerUpSelect(function (powerUp) {
+  function doStart(powerUp) {
     const spongePlayer = createPlayer(characters.spongebob, multiplayer.mode === "double" || selected === "spongebob", initialHp);
     const patrickPlayer = createPlayer(characters.patrick, selected === "patrick" && multiplayer.mode !== "double", initialHp);
     if (multiplayer.mode === "double") {
@@ -2339,7 +1787,21 @@ function startLevel(levelNum) {
     startLoop();
     sendNetworkMessage({ type: "start" });
     sendSnapshot(true);
-  });
+    bgMusic.play().then(function () {
+      musicPlaying = true;
+      musicToggle.textContent = "🔊";
+    }).catch(function () {});
+  }
+
+  if (levelNum === 1) {
+    renderer.characterView = false;
+    showCameraViewChoice(function () {
+      showPowerUpSelect(doStart);
+    });
+  } else {
+    renderer.characterView = false;
+    showPowerUpSelect(doStart);
+  }
 }
 
 function togglePause() {
@@ -2364,6 +1826,16 @@ window.addEventListener("keydown", (event) => {
     togglePause();
     return;
   }
+  if (event.key === "k" || event.key === "K") {
+    event.preventDefault();
+    dragOpponentToVoid();
+    return;
+  }
+  if (event.key === "l" || event.key === "L") {
+    event.preventDefault();
+    rescueFromVoid();
+    return;
+  }
   if (state?.paused) return;
   if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", " "].includes(event.key)) {
     event.preventDefault();
@@ -2375,13 +1847,45 @@ window.addEventListener("keyup", (event) => {
   keys.delete(event.key.length === 1 ? event.key.toLowerCase() : event.key);
 });
 
-canvas.addEventListener("pointerdown", () => {
+var mouseDragThreshold = 5;
+var pointerStart = null;
+
+renderer.canvas.addEventListener("pointerdown", (event) => {
   if (state?.waitingForNextLevel) {
     confirmLevelComplete();
     return;
   }
-  const human = state?.players.find((player) => player.controlledByHuman);
-  if (human && state.running && human.catchCooldown <= 0) tryCatch(human);
+  mouseDown = true;
+  mouseTarget = null;
+  pointerStart = { clientX: event.clientX, clientY: event.clientY };
+});
+
+window.addEventListener("pointermove", (event) => {
+  if (!mouseDown) return;
+  if (renderer.characterView) return;
+  if (!state || !state.running) return;
+  if (!pointerStart) return;
+  var pdx = event.clientX - pointerStart.clientX;
+  var pdy = event.clientY - pointerStart.clientY;
+  if (Math.abs(pdx) > mouseDragThreshold || Math.abs(pdy) > mouseDragThreshold) {
+    var gamePos = renderer.screenToGame(event.clientX, event.clientY);
+    if (gamePos) {
+      mouseTarget = gamePos;
+    }
+  }
+});
+
+window.addEventListener("pointerup", () => {
+  if (!mouseDown) return;
+
+  if (!mouseTarget && !state?.waitingForNextLevel) {
+    const human = state?.players.find((player) => player.controlledByHuman);
+    if (human && state && state.running && human.catchCooldown <= 0) tryCatch(human);
+  }
+
+  mouseDown = false;
+  mouseTarget = null;
+  pointerStart = null;
 });
 
 document.querySelectorAll("[data-move]").forEach((button) => {
@@ -2435,6 +1939,18 @@ createRoomButton.addEventListener("click", createRoom);
 joinRoomButton.addEventListener("click", joinRoom);
 copyRoomButton.addEventListener("click", copyRoomCode);
 readyButton.addEventListener("click", setReady);
+
+// Look-at buttons: focus camera on specific player for 3 seconds
+document.getElementById("lookAtSponge").addEventListener("click", function () {
+  if (!state || !state.running || renderer.characterView) return;
+  renderer.focusOnPlayer("spongebob", 3);
+});
+
+document.getElementById("lookAtPatrick").addEventListener("click", function () {
+  if (!state || !state.running || renderer.characterView) return;
+  renderer.focusOnPlayer("patrick", 3);
+});
+
 roomCodeInput.addEventListener("input", () => {
   roomCodeInput.value = roomCodeInput.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
 });
@@ -2491,6 +2007,38 @@ pauseButton.addEventListener("click", togglePause);
 rulesButton.addEventListener("click", function () {
   rulesOverlay.hidden = false;
 });
+
+function dragOpponentToVoid() {
+  if (!state || !state.running) return;
+  var human = state.players.find(function (p) { return p.controlledByHuman; });
+  var opponent = getOpponent(human);
+  if (!human || !opponent || opponent.hp <= 0) return;
+
+  opponent.voidFall = 0.01;
+  opponent.vx = 0;
+  opponent.vy = 0;
+  opponent.catchBonusCooldown = 1.05;
+
+  var bonusPoints = hasPowerUp("doubleScore") ? 20 : 10;
+  human.score += bonusPoints;
+  human.caughtFlash = 0.35;
+  human.bonusFlash = 0.7;
+  statusText.textContent = human.name + "把" + opponent.name + "拖入虚空，获得 " + bonusPoints + " 分";
+}
+
+function rescueFromVoid() {
+  if (!state || !state.running) return;
+  var human = state.players.find(function (p) { return p.controlledByHuman; });
+  if (!human || human.voidFall <= 0 || human.hp <= 10) return;
+
+  human.x = 480;
+  human.y = 270;
+  human.voidFall = 0;
+  human.vx = 0;
+  human.vy = 0;
+  statusText.textContent = human.name + "从虚空中逃脱，回到初始地";
+}
+
 
 closeRules.addEventListener("click", function () {
   rulesOverlay.hidden = true;
